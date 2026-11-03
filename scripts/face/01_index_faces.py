@@ -24,6 +24,7 @@ from retrieval.adapters.files import (
 )
 from retrieval.adapters.image_io import read_image_bgr
 from retrieval.adapters.manifest import write_run_manifest
+from retrieval.adapters.preparation_progress import IndexProgress
 from retrieval.domain.face_policy import embedding_from_face, sorted_faces
 
 
@@ -62,6 +63,7 @@ def main() -> int:
         else None
     )
 
+    preparation = IndexProgress("face", len(image_paths))
     app = build_face_app(device=args.device, det_size=args.det_size)
 
     rows = []
@@ -70,7 +72,7 @@ def main() -> int:
     n_no_face = 0
     n_no_emb = 0
 
-    for img_path in tqdm(image_paths, desc="Indexing faces", unit="img"):
+    for img_path in preparation.track(tqdm(image_paths, desc="Indexing faces", unit="img")):
         img = read_image_bgr(img_path)
         if img is None:
             n_read_fail += 1

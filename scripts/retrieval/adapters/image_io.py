@@ -82,11 +82,14 @@ def oriented_rgb(image: Image.Image, path: Path) -> Image.Image:
 
 
 def read_image_bgr(path: Path) -> np.ndarray | None:
-    if not is_heif(path):
-        return cv2.imread(str(path))
     try:
+        if not is_heif(path):
+            # Python opens Unicode paths correctly on Windows; OpenCV only
+            # receives the bytes and keeps its existing color/orientation policy.
+            encoded = np.frombuffer(path.read_bytes(), dtype=np.uint8)
+            return cv2.imdecode(encoded, cv2.IMREAD_COLOR) if encoded.size else None
         with open_image(path) as image:
             rgb = np.asarray(oriented_rgb(image, path))
         return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-    except (OSError, ValueError):
+    except (OSError, ValueError, cv2.error):
         return None

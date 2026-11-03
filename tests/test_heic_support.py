@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import cv2
 from PIL import Image
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -51,12 +52,41 @@ class HeicSupportTests(unittest.TestCase):
         self.assertEqual(preview.shape, (200, 400, 3))
         self.assertEqual(preview[0, 0].tolist(), [10, 20, 30])
 
-    def test_jpeg_still_uses_existing_opencv_decoder(self):
-        expected = np.zeros((3, 4, 3), dtype=np.uint8)
-        with mock.patch("retrieval.adapters.image_io.cv2.imread", return_value=expected) as read:
-            result = read_image_bgr(Path("ordinary.jpg"))
-        self.assertIs(result, expected)
-        read.assert_called_once_with("ordinary.jpg")
+    def test_jpeg_preserves_opencv_pixels_and_exif_orientation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "ordinary.jpg"
+            image = Image.new("RGB", (8, 4), color=(10, 20, 30))
+            image.getexif()[274] = 6
+            image.save(path, exif=image.getexif())
+            expected = cv2.imread(str(path))
+            self.assertIsNotNone(expected)
+            np.testing.assert_array_equal(read_image_bgr(path), expected)
+
+    def test_real_images_in_unicode_folders_are_decoded_without_renaming(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "Cerco de Jericó" / "1º dia" / "家庭"
+            folder.mkdir(parents=True)
+            for extension in ("JPG", "png", "bmp", "webp"):
+                with self.subTest(extension=extension):
+                    path = folder / f"fotografia çã.{extension}"
+                    Image.new("RGB", (16, 12), color=(40, 80, 120)).save(path)
+                    original = path.read_bytes()
+                    decoded = read_image_bgr(path)
+                    self.assertIsNotNone(decoded)
+                    self.assertEqual(decoded.shape, (12, 16, 3))
+                    self.assertTrue(np.allclose(decoded[0, 0], [120, 80, 40], atol=3))
+                    self.assertEqual(path.read_bytes(), original)
+
+    def test_missing_empty_and_corrupt_images_return_none(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            empty = folder / "empty.jpg"
+            empty.touch()
+            corrupt = folder / "corrupt.jpg"
+            corrupt.write_bytes(b"not an image")
+            for path in (empty, corrupt, folder / "missing.jpg"):
+                with self.subTest(path=path):
+                    self.assertIsNone(read_image_bgr(path))
 
     def test_open_heic_requests_plugin_registration(self):
         image = Image.new("RGB", (4, 3))

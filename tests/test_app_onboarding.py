@@ -69,7 +69,7 @@ class AppOnboardingTests(unittest.TestCase):
         self.assertNotIn("Fonte das fotos", [item.label for item in app.selectbox])
         self.assertEqual(len(app.text_input), 0)
 
-    def test_research_requires_opt_in_and_defaults_to_personal_album_not_gallagher(self):
+    def test_research_requires_opt_in_and_supports_external_indexes(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)
             album = Album("Família", folder / "indexes", folder, True)
@@ -77,47 +77,68 @@ class AppOnboardingTests(unittest.TestCase):
                 "retrieval.adapters.album_store.album_summary", return_value=SUMMARY
             ), mock.patch("app.runtime.execute_search") as search:
                 app = AppTest.from_file(str(ROOT / "scripts/app/streamlit_app.py")).run()
+                app.session_state["research_source"] = "Gallagher final"
                 app.radio(key="ui_profile").set_value("Pesquisa").run()
                 self.assertEqual(app.selectbox(key="research_source").label, "Fonte das fotos")
                 self.assertEqual(app.selectbox(key="research_source").value, "Meu álbum")
-                app.selectbox(key="research_source").set_value("Gallagher final").run()
-                self.assertEqual(app.selectbox(key="research_source").value, "Gallagher final")
+                self.assertEqual(app.selectbox(key="research_source").options, ["Meu álbum", "Índices personalizados"])
+                app.selectbox(key="research_source").set_value("Índices personalizados").run()
+                self.assertEqual(len(app.text_input), 2)
+                self.assertEqual(len(app.exception), 0)
                 app.radio(key="ui_profile").set_value("Uso pessoal").run()
         self.assertEqual(len(app.exception), 0)
         self.assertNotIn("Fonte das fotos", [item.label for item in app.selectbox])
         self.assertEqual(app.selectbox(key="album_selection").value, str(album.output_dir))
         search.assert_not_called()
 
-    def test_submit_prepares_once_and_selects_new_album_for_search(self):
+    def test_preparation_survives_navigation_and_refresh_until_ready(self):
         with tempfile.TemporaryDirectory() as temporary:
             task = Path(temporary)
             photos = task / "photos"
             photos.mkdir()
             output = task / "collections" / "familia"
-            album = Album("Família", output, photos, True)
+            album = Album("Família", output, photos, False)
             discovered = []
+            status = {"state": "running", "stage": "face", "face_completed": 3, "face_total": 10}
 
             def fake_prepare(*args, **kwargs):
                 discovered.append(album)
-                return "mock preparation completed"
 
-            with mock.patch("retrieval.adapters.album_store.discover_albums", side_effect=lambda: list(discovered)), mock.patch(
+            with mock.patch("retrieval.adapters.album_store.discover_albums", side_effect=lambda *args: list(discovered)), mock.patch(
                 "retrieval.adapters.album_store.album_output_dir", return_value=output
             ), mock.patch("retrieval.adapters.album_store.album_summary", return_value=SUMMARY), mock.patch(
-                "retrieval.adapters.album_store.prepare_album", side_effect=fake_prepare
-            ) as prepare:
+                "app.album_views.start_album_preparation", side_effect=fake_prepare
+            ) as prepare, mock.patch("app.album_views.preparation_status", side_effect=lambda _: dict(status)), mock.patch(
+                "retrieval.adapters.album_jobs.preparation_status", side_effect=lambda _: dict(status)
+            ):
                 app = AppTest.from_file(str(ROOT / "scripts/app/streamlit_app.py")).run()
                 button(app, "Preparar meu primeiro álbum").click().run()
                 self.assertEqual(app.radio(key="app_page").value, "Meus álbuns")
                 next(item for item in app.text_input if item.label == "Nome do álbum").set_value("Família")
                 next(item for item in app.text_input if item.label == "Pasta com as fotos neste computador").set_value(str(photos))
                 button(app, "Preparar álbum").click().run()
-
-            self.assertEqual(len(app.exception), 0)
-            prepare.assert_called_once_with(photos, output, "Família", device="cpu", overwrite=False)
-            self.assertEqual(app.radio(key="app_page").value, "Buscar fotos")
-            self.assertEqual(app.selectbox(key="album_selection").value, str(output))
-            self.assertIn("preparado", app.success[0].value)
+                self.assertEqual(len(app.exception), 0)
+                prepare.assert_called_once_with(photos, output, "Família", device="cpu", overwrite=False)
+                self.assertIn("Rostos: 3 de 10", str(app.get("progress")[0].proto.text))
+                app.radio(key="app_page").set_value("Buscar fotos").run()
+                self.assertIn("Preparação · Família", [item.value for item in app.subheader])
+                status["face_completed"] = 7
+                app.radio(key="app_page").set_value("Meus álbuns").run()
+                self.assertIn("Rostos: 7 de 10", str(app.get("progress")[0].proto.text))
+                # A browser refresh creates a new session; disk/job state still supplies the monitor.
+                refreshed = AppTest.from_file(str(ROOT / "scripts/app/streamlit_app.py")).run()
+                self.assertIn("Preparação · Família", [item.value for item in refreshed.subheader])
+                self.assertIn("Rostos: 7 de 10", str(refreshed.get("progress")[0].proto.text))
+                status.update(state="completed", stage="completed")
+                discovered[:] = [Album("Família", output, photos, True)]
+                app.run()
+                self.assertEqual(len(app.exception), 0)
+                self.assertIn("Álbum pronto para buscar.", [item.value for item in app.success])
+                next(item for item in app.button if item.key == f"monitor_use_{output}").click().run()
+                self.assertEqual(len(app.exception), 0)
+                self.assertEqual(app.radio(key="app_page").value, "Buscar fotos")
+                self.assertEqual(app.selectbox(key="album_selection").value, str(output))
+                self.assertEqual(prepare.call_count, 1)
 
     def test_result_controls_allow_all_or_a_limit_above_fifty(self):
         with mock.patch("retrieval.adapters.album_store.discover_albums", return_value=[]):
@@ -139,14 +160,15 @@ class AppOnboardingTests(unittest.TestCase):
                     raise ValueError("Confirme a remoção dos índices deste álbum")
                 discovered.clear()
 
-            with mock.patch("retrieval.adapters.album_store.discover_albums", side_effect=lambda: list(discovered)), mock.patch(
+            with mock.patch("retrieval.adapters.album_store.discover_albums", side_effect=lambda *args: list(discovered)), mock.patch(
                 "retrieval.adapters.album_store.album_summary", return_value=SUMMARY
             ), mock.patch("retrieval.adapters.album_store.remove_album", side_effect=fake_remove) as removal:
                 app = AppTest.from_file(str(ROOT / "scripts/app/streamlit_app.py")).run()
                 app.radio(key="app_page").set_value("Meus álbuns").run()
                 app.radio(key="album_action").set_value("Remover").run()
                 button(app, "Remover álbum").click().run()
-                removal.assert_called_once_with(album.output_dir, confirmed=False)
+                removal.assert_not_called()
+                self.assertIn("Marque a confirmação", app.error[0].value)
                 removal.reset_mock()
                 next(item for item in app.checkbox if item.label.startswith("Confirmo")).check()
                 button(app, "Remover álbum").click().run()

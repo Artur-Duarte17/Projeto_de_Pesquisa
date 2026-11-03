@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import json
 import os
 import re
@@ -10,9 +11,12 @@ import stat
 import subprocess
 import sys
 import threading
+import time
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+
+from retrieval.adapters.preparation_progress import LOG_FILE, PROGRESS_FILE, update_progress
 
 ROOT = Path(__file__).resolve().parents[3]
 COLLECTIONS_DIR = ROOT / "outputs" / "collections"
@@ -26,7 +30,7 @@ REQUIRED_FILES = (
     "global/global_metadata.csv",
     "global/global_index_manifest.json",
 )
-GENERATED_FILES = frozenset((*REQUIRED_FILES, INCOMPLETE_MARKER, "global/global_failures.csv"))
+GENERATED_FILES = frozenset((*REQUIRED_FILES, INCOMPLETE_MARKER, PROGRESS_FILE, LOG_FILE, "global/global_failures.csv"))
 GENERATED_DIRECTORIES = frozenset({"face", "global"})
 WINDOWS_RESERVED_NAMES = {"con", "prn", "aux", "nul"} | {
     f"{prefix}{number}" for prefix in ("com", "lpt") for number in range(1, 10)
@@ -145,6 +149,10 @@ def prepare_album(
     if not _PREPARATION_LOCK.acquire(blocking=False):
         raise ValueError("Outro álbum já está sendo preparado. Aguarde o término")
     try:
+        from retrieval.adapters.album_jobs import any_preparation_running
+
+        if any_preparation_running(collections_dir):
+            raise ValueError("Outro álbum já está sendo preparado. Aguarde o término")
         return _prepare_album(photo_dir, output_dir, name, device, overwrite, collections_dir)
     finally:
         _PREPARATION_LOCK.release()
@@ -158,6 +166,39 @@ def _prepare_album(
     overwrite: bool,
     collections_dir: Path,
 ) -> str:
+    photo_dir, output_dir = validate_preparation(photo_dir, output_dir, name, device, overwrite, collections_dir)
+    begin_preparation(photo_dir, output_dir, name)
+    marker = output_dir / INCOMPLETE_MARKER
+    try:
+        completed = subprocess.run(
+            preparation_command(photo_dir, output_dir, name.strip(), device, overwrite),
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
+                 "CIBIR_PROGRESS_DIR": str(output_dir)},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except OSError as exc:
+        update_progress(output_dir, state="failed", error="Não foi possível iniciar a preparação")
+        raise AlbumPreparationError("Não foi possível iniciar a preparação do álbum", str(exc)) from exc
+    log = completed.stdout + "\n" + completed.stderr
+    (output_dir / LOG_FILE).write_text(log, encoding="utf-8")
+    if completed.returncode != 0 or not all((output_dir / p).is_file() for p in REQUIRED_FILES):
+        update_progress(output_dir, state="failed", error="A preparação não terminou; tente novamente antes de buscar")
+        # An interrupted/failed update must not expose mixed old/new indexes.
+        raise AlbumPreparationError("A preparação não terminou; tente novamente antes de buscar", log)
+    marker.unlink()
+    update_progress(output_dir, state="completed", stage="completed")
+    return log
+
+
+def validate_preparation(
+    photo_dir: Path, output_dir: Path, name: str, device: str, overwrite: bool, collections_dir: Path,
+) -> tuple[Path, Path]:
     photo_dir = photo_dir.resolve()
     output_dir = _validate_output(output_dir, collections_dir)
     if not photo_dir.is_dir():
@@ -170,44 +211,56 @@ def _prepare_album(
         raise ValueError("Os índices não podem ser gravados dentro da pasta de fotos")
     if output_dir.exists() and not overwrite:
         raise ValueError("Esse álbum já existe; selecione-o para atualizar")
+    return photo_dir, output_dir
 
+
+def begin_preparation(photo_dir: Path, output_dir: Path, name: str) -> None:
+    """Register the album before starting so navigation can always discover it."""
     output_dir.mkdir(parents=True, exist_ok=True)
     marker = output_dir / INCOMPLETE_MARKER
     marker.write_text(
         json.dumps({"name": name.strip(), "photo_dir": str(photo_dir)}, ensure_ascii=False),
         encoding="utf-8",
     )
-    try:
-        completed = subprocess.run(
-            preparation_command(photo_dir, output_dir, name.strip(), device, overwrite),
-            cwd=ROOT,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8"},
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False,
-        )
-    except OSError as exc:
-        raise AlbumPreparationError("Não foi possível iniciar a preparação do álbum", str(exc)) from exc
-    log = completed.stdout + "\n" + completed.stderr
-    if completed.returncode != 0 or not all((output_dir / p).is_file() for p in REQUIRED_FILES):
-        # Keep the marker: an interrupted/failed update must not mix old and
-        # new indexes in the normal search screen. A retry updates this album.
-        raise AlbumPreparationError("A preparação não terminou; tente novamente antes de buscar", log)
-    marker.unlink()
-    return log
+    # Reset counts when updating; previous-run counts must never appear as new progress.
+    (output_dir / PROGRESS_FILE).unlink(missing_ok=True)
+    update_progress(output_dir, state="queued", stage="starting", started_at=time.time())
 
 
 def album_summary(album: Album) -> dict:
     face = _read_json(album.face_index / "face_index_manifest.json").get("extra", {})
     global_data = _read_json(album.global_index / "global_index_manifest.json").get("extra", {})
+    face_scanned = face.get("images_scanned")
+    without_face = face.get("images_without_face")
+    face_failures = face.get("read_failures", 0)
+    with_face = None
+    if all(isinstance(value, int) for value in (face_scanned, without_face, face_failures)):
+        with_face = max(0, face_scanned - without_face - face_failures)
     return {
         "images_scanned": global_data.get("images_scanned"),
+        "images_indexed": global_data.get("embeddings"),
+        "images_with_faces": with_face,
+        "images_without_faces": without_face,
         "global_failures": global_data.get("failures", 0),
-        "face_read_failures": face.get("read_failures", 0),
+        "face_read_failures": face_failures,
     }
+
+
+def album_read_failures(album: Album, limit: int = 100) -> list[dict[str, str]]:
+    """Read a bounded report; missing historical reports never prevent a search."""
+    failures = []
+    try:
+        with (album.global_index / "global_failures.csv").open(encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                if len(failures) >= limit:
+                    break
+                path = row.get("image_path") or ""
+                if path:
+                    failures.append({"filename": path.replace("\\", "/").rsplit("/", 1)[-1],
+                                     "diagnostic": row.get("error") or "Falha de leitura sem diagnóstico disponível."})
+    except (OSError, UnicodeError, csv.Error):
+        return []
+    return failures
 
 
 def _is_link_or_junction(path: Path) -> bool:
@@ -232,6 +285,10 @@ def remove_album(
     if not _PREPARATION_LOCK.acquire(blocking=False):
         raise ValueError("Um álbum está sendo preparado. Aguarde antes de remover")
     try:
+        from retrieval.adapters.album_jobs import any_preparation_running
+
+        if any_preparation_running(collections_dir):
+            raise ValueError("Um álbum está sendo preparado. Aguarde antes de remover")
         if _is_link_or_junction(output_dir):
             raise ValueError("Não é permitido remover um álbum por um atalho ou vínculo de pasta")
         output_dir = _validate_output(output_dir, collections_dir)

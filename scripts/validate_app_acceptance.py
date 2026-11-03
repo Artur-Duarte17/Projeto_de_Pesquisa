@@ -29,6 +29,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from app.runtime import FUSION_MODE, GLOBAL_MODE, cached_face_app
 from retrieval.adapters.album_store import album_output_dir, discover_albums
+from retrieval.adapters.album_jobs import preparation_status
 from retrieval.adapters.files import list_images, sha256_file
 from retrieval.adapters.run_paths import require_empty_target, resolve_run_root
 
@@ -49,6 +50,23 @@ def require_healthy(app: AppTest) -> None:
         raise AssertionError("Application error: " + str(app.error[0].value))
 
 
+def wait_for_album(output_dir: Path, timeout: float = 900) -> None:
+    """Wait for the real background worker, never infer completion from a click."""
+    deadline = time.monotonic() + timeout
+    last_stage = None
+    while time.monotonic() < deadline:
+        status = preparation_status(output_dir)
+        if status.get("state") == "completed":
+            return
+        if status.get("state") in {"failed", "interrupted"}:
+            raise AssertionError(f"Album preparation {status['state']}: {status.get('error', 'check preparation log')}")
+        if status.get("stage") != last_stage:
+            last_stage = status.get("stage")
+            print(f"[WAIT] album stage: {last_stage}", flush=True)
+        time.sleep(1)
+    raise TimeoutError("Album preparation did not finish within the acceptance timeout")
+
+
 class ReferenceUpload(io.BytesIO):
     def __init__(self, path: Path):
         super().__init__(path.read_bytes())
@@ -63,6 +81,8 @@ def main() -> int:
     parser.add_argument("--album-name", required=True,
                         help="New, dedicated validation album; existing albums are never reused")
     parser.add_argument("--device", choices=["cpu", "cuda"], default="cpu")
+    parser.add_argument("--skip-oversized-jpeg", action="store_true",
+                        help="Explicitly skip the oversized-JPEG probe for collections without that fixture")
     args = parser.parse_args()
     photos = args.photo_dir.resolve()
     if not photos.is_dir():
@@ -103,9 +123,15 @@ def main() -> int:
         print("[RUN] preparing real validation album", flush=True)
         button(app, "Preparar álbum").click().run(timeout=900)
         require_healthy(app)
+        wait_for_album(album_dir)
+        app = AppTest.from_file(str(ROOT / "scripts/app/streamlit_app.py"), default_timeout=900)
+        app.session_state["album_selection"] = str(album_dir)
+        app.session_state["ui_device"] = args.device
+        app.run()
+        require_healthy(app)
         assert app.selectbox(key="album_selection").value == str(album_dir)
-        global_manifest = json.loads((album_dir / "global/global_index_manifest.json").read_text())
-        face_manifest = json.loads((album_dir / "face/face_index_manifest.json").read_text())
+        global_manifest = json.loads((album_dir / "global/global_index_manifest.json").read_text(encoding="utf-8"))
+        face_manifest = json.loads((album_dir / "face/face_index_manifest.json").read_text(encoding="utf-8"))
         global_meta = pd.read_csv(album_dir / "global/global_metadata.csv")
         face_meta = pd.read_csv(album_dir / "face/face_metadata.csv")
         scanned = len(list_images(photos))
@@ -188,6 +214,7 @@ def main() -> int:
         print("[RUN] updating only the validation album", flush=True)
         button(app, "Atualizar álbum").click().run(timeout=900)
         require_healthy(app)
+        wait_for_album(album_dir)
         after_update = {name: sha256_file(album_dir / name) for name in before_update}
         assert before_update == after_update
         assert not Path(str(album_dir) + "_v2").exists()
@@ -201,18 +228,21 @@ def main() -> int:
 
         # Probe the real oversized JPEG, without creating or rewriting a photo.
         reduced = global_manifest["extra"].get("reduced_images", [])
-        if not reduced:
+        if not reduced and not args.skip_oversized_jpeg:
             raise AssertionError("This run must include a real JPEG using controlled reduced decoding")
-        large_path = Path(reduced[0]["image_path"])
-        large_path = large_path if large_path.is_absolute() else ROOT / large_path
-        with mock.patch("streamlit.file_uploader", return_value=ReferenceUpload(large_path)):
-            app.run(timeout=900)
-            button(app, "Buscar fotos no álbum").click().run(timeout=900)
-            require_healthy(app)
-            assert not app.session_state["last_search"]["results"].empty
-            with JpegImagePlugin.JpegImageFile(large_path) as header:
-                dimensions = header.size
-            checkpoint("oversized_jpeg_upload_global_search_and_preview", source_pixels=dimensions[0] * dimensions[1])
+        if reduced:
+            large_path = Path(reduced[0]["image_path"])
+            large_path = large_path if large_path.is_absolute() else ROOT / large_path
+            with mock.patch("streamlit.file_uploader", return_value=ReferenceUpload(large_path)):
+                app.run(timeout=900)
+                button(app, "Buscar fotos no álbum").click().run(timeout=900)
+                require_healthy(app)
+                assert not app.session_state["last_search"]["results"].empty
+                with JpegImagePlugin.JpegImageFile(large_path) as header:
+                    dimensions = header.size
+                checkpoint("oversized_jpeg_upload_global_search_and_preview", source_pixels=dimensions[0] * dimensions[1])
+        else:
+            checkpoint("oversized_jpeg_probe_skipped", reason="explicit_flag_collection_without_oversized_jpeg")
 
         providers = {name: model.session.get_providers() for name, model in cached_face_app(args.device, 640).models.items()
                      if hasattr(model, "session")}

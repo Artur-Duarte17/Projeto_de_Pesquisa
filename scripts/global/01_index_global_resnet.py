@@ -36,6 +36,7 @@ from retrieval.adapters.image_io import (
     oriented_rgb,
 )
 from retrieval.adapters.manifest import write_run_manifest
+from retrieval.adapters.preparation_progress import IndexProgress
 
 
 def parse_args() -> argparse.Namespace:
@@ -109,6 +110,7 @@ def main() -> int:
         else None
     )
 
+    preparation = IndexProgress("global", len(image_paths))
     extractor, transform, device = build_resnet50_feature_extractor(
         device=args.device,
         weights_name=args.weights,
@@ -120,6 +122,7 @@ def main() -> int:
     failures = []
     reduced_images = []
     progress = tqdm(total=len(image_paths), desc="Indexing global embeddings", unit="img")
+    preparation.update(0)
     with ThreadPoolExecutor(max_workers=args.workers) as executor:
         for batch_start in range(0, len(image_paths), args.batch_size):
             batch_paths = image_paths[batch_start : batch_start + args.batch_size]
@@ -174,6 +177,7 @@ def main() -> int:
                     )
                     embs.append(embedding)
             progress.update(len(batch_paths))
+            preparation.update(min(batch_start + len(batch_paths), len(image_paths)))
     progress.close()
 
     if not embs:

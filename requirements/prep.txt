@@ -1,7 +1,0 @@
-opencv-python
-numpy
-pandas
-tqdm
-matplotlib
-scikit-learn
-gdown

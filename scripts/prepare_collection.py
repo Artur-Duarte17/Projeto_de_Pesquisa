@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -11,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from project_paths import OUTPUTS_DIR
 from retrieval.adapters.manifest import write_run_manifest
+from retrieval.adapters.preparation_progress import update_progress
 
 
 def parse_args() -> argparse.Namespace:
@@ -30,6 +32,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-images", type=int, default=None)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--app-job", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
 
@@ -88,8 +91,7 @@ def protected_outputs(output_dir: Path) -> list[Path]:
     ]
 
 
-def main() -> int:
-    args = parse_args()
+def prepare(args: argparse.Namespace) -> int:
     input_dir = args.input_dir.resolve()
     output_dir = args.output_dir.resolve()
     if not input_dir.is_dir():
@@ -125,6 +127,8 @@ def main() -> int:
         print(f"[RUN] {subprocess.list2cmdline(command)}")
         subprocess.run(command, cwd=ROOT, check=True)
 
+    if os.environ.get("CIBIR_PROGRESS_DIR"):
+        update_progress(output_dir, stage="finalizing")
     face_manifest = output_dir / "face" / "face_index_manifest.json"
     global_manifest = output_dir / "global" / "global_index_manifest.json"
     manifest_path = write_run_manifest(
@@ -153,6 +157,30 @@ def main() -> int:
     print(f"[OK] Collection prepared: {output_dir}")
     print(f"[OK] Manifest: {manifest_path}")
     return 0
+
+
+def main() -> int:
+    args = parse_args()
+    if os.environ.get("CIBIR_PROGRESS_DIR"):
+        update_progress(args.output_dir.resolve(), state="running", stage="starting", pid=os.getpid())
+    if not args.app_job:
+        return prepare(args)
+    from retrieval.adapters.album_store import INCOMPLETE_MARKER, REQUIRED_FILES
+
+    output_dir = args.output_dir.resolve()
+    if not os.environ.get("CIBIR_PROGRESS_DIR"):
+        update_progress(output_dir, state="running", stage="starting", pid=os.getpid())
+    try:
+        result = prepare(args)
+        if result != 0 or not all((output_dir / path).is_file() for path in REQUIRED_FILES):
+            raise RuntimeError("A preparação não gerou todos os índices necessários")
+        update_progress(output_dir, stage="finalizing")
+        (output_dir / INCOMPLETE_MARKER).unlink()
+        update_progress(output_dir, state="completed", stage="completed")
+        return result
+    except BaseException:
+        update_progress(output_dir, state="failed", error="A preparação não terminou. Consulte os detalhes e tente novamente.")
+        raise
 
 
 if __name__ == "__main__":
