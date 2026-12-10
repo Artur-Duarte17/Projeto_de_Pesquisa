@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -12,6 +13,9 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from project_paths import OUTPUTS_DIR
 from retrieval.adapters.manifest import write_run_manifest
+from retrieval.adapters.drive_checkpoint import CHECKPOINT_FILE
+from retrieval.adapters.drive_photos import DRIVE_PAUSE_EXIT, INVENTORY, inventory_paths, list_drive_photos
+from retrieval.adapters.files import IMAGE_EXTS
 from retrieval.adapters.preparation_progress import update_progress
 
 
@@ -19,7 +23,9 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Create face and global indexes for a folder of photographs."
     )
-    parser.add_argument("--input-dir", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--input-dir", type=Path)
+    source.add_argument("--drive-link")
     parser.add_argument("--collection-name", default=None, help="Display name in the local application")
     parser.add_argument(
         "--output-dir",
@@ -32,6 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--max-images", type=int, default=None)
     parser.add_argument("--overwrite", action="store_true")
+    parser.add_argument("--resume-drive", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--app-job", action="store_true", help=argparse.SUPPRESS)
     return parser.parse_args()
 
@@ -46,6 +53,7 @@ def build_commands(
     batch_size: int,
     workers: int,
     max_images: int | None,
+    drive_inventory: Path | None = None,
 ) -> list[list[str]]:
     face_command = [
         python_executable,
@@ -78,6 +86,9 @@ def build_commands(
     if max_images is not None:
         face_command.extend(["--max-images", str(max_images)])
         global_command.extend(["--max-images", str(max_images)])
+    if drive_inventory is not None:
+        for command in (face_command, global_command):
+            command.extend(["--drive-inventory", str(drive_inventory)])
     return [face_command, global_command]
 
 
@@ -92,19 +103,16 @@ def protected_outputs(output_dir: Path) -> list[Path]:
 
 
 def prepare(args: argparse.Namespace) -> int:
-    input_dir = args.input_dir.resolve()
     output_dir = args.output_dir.resolve()
-    if not input_dir.is_dir():
+    drive_link = getattr(args, "drive_link", None)
+    input_dir = args.input_dir.resolve() if args.input_dir is not None else None
+    if input_dir is not None and not input_dir.is_dir():
         raise FileNotFoundError(f"Input directory not found: {input_dir}")
     if args.det_size <= 0 or args.batch_size <= 0 or args.workers <= 0:
         raise ValueError("det-size, batch-size and workers must be positive")
     if args.max_images is not None and args.max_images <= 0:
         raise ValueError("max-images must be positive")
-    try:
-        output_dir.relative_to(input_dir)
-    except ValueError:
-        pass
-    else:
+    if input_dir is not None and (output_dir == input_dir or input_dir in output_dir.parents):
         raise ValueError("Output directory cannot be inside the input photo directory")
 
     existing = [path for path in protected_outputs(output_dir) if path.exists()]
@@ -113,15 +121,33 @@ def prepare(args: argparse.Namespace) -> int:
         raise FileExistsError(f"Collection outputs already exist; use --overwrite: {joined}")
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    inventory = output_dir / INVENTORY if drive_link else None
+    if inventory is not None and args.resume_drive and inventory.is_file():
+        if not inventory_paths(inventory):
+            raise ValueError("O inventário salvo do Drive está vazio.")
+    elif inventory is not None:
+        if os.environ.get("CIBIR_PROGRESS_DIR"):
+            update_progress(output_dir, stage="drive_listing")
+        photos = list_drive_photos(drive_link, IMAGE_EXTS, args.max_images)
+        if not photos:
+            raise ValueError("Nenhuma foto compatível foi encontrada. Confira se o link permite leitura sem login.")
+        pending_inventory = inventory.with_suffix(".tmp")
+        pending_inventory.write_text(json.dumps(photos, ensure_ascii=False), encoding="utf-8")
+        pending_inventory.replace(inventory)
+    checkpoints = [output_dir / stage / CHECKPOINT_FILE for stage in ("face", "global")]
+    if not args.resume_drive:
+        for checkpoint in checkpoints:
+            checkpoint.unlink(missing_ok=True)
     commands = build_commands(
         python_executable=sys.executable,
-        input_dir=input_dir,
+        input_dir=input_dir or output_dir,
         output_dir=output_dir,
         device=args.device,
         det_size=args.det_size,
         batch_size=args.batch_size,
         workers=args.workers,
         max_images=args.max_images,
+        drive_inventory=inventory,
     )
     for command in commands:
         print(f"[RUN] {subprocess.list2cmdline(command)}")
@@ -143,8 +169,9 @@ def prepare(args: argparse.Namespace) -> int:
             "max_images": args.max_images,
             "identity_labels_stored": False,
             "collection_name": args.collection_name,
+            **({"drive_link": drive_link} if drive_link else {}),
         },
-        inputs={"input_directory": input_dir},
+        inputs={"input_directory": input_dir, **({"drive_inventory": inventory} if inventory else {})},
         result_files={
             "face_index_manifest": face_manifest,
             "global_index_manifest": global_manifest,
@@ -154,6 +181,8 @@ def prepare(args: argparse.Namespace) -> int:
             "global_index_directory": str(output_dir / "global"),
         },
     )
+    if inventory is None and args.app_job:
+        (output_dir / INVENTORY).unlink(missing_ok=True)
     print(f"[OK] Collection prepared: {output_dir}")
     print(f"[OK] Manifest: {manifest_path}")
     return 0
@@ -177,9 +206,21 @@ def main() -> int:
         update_progress(output_dir, stage="finalizing")
         (output_dir / INCOMPLETE_MARKER).unlink()
         update_progress(output_dir, state="completed", stage="completed")
+        for stage in ("face", "global"):
+            try:
+                (output_dir / stage / CHECKPOINT_FILE).unlink(missing_ok=True)
+            except OSError:
+                print(f"[WARN] Não foi possível remover o ponto de retomada de {stage}.")
         return result
-    except BaseException:
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode == DRIVE_PAUSE_EXIT:
+            update_progress(output_dir, state="paused")
+            return DRIVE_PAUSE_EXIT
         update_progress(output_dir, state="failed", error="A preparação não terminou. Consulte os detalhes e tente novamente.")
+        raise
+    except BaseException as exc:
+        message = str(exc) if isinstance(exc, ValueError) else "A preparação não terminou. Consulte os detalhes e tente novamente."
+        update_progress(output_dir, state="failed", error=message)
         raise
 
 

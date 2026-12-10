@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -19,6 +20,37 @@ from test_app_onboarding import SUMMARY, button, results_pagination_app
 
 
 class InteractionTests(unittest.TestCase):
+    def test_facial_export_prepares_all_pages_with_distinct_originals(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            paths = []
+            for rank in range(1, 26):
+                path = folder / str(rank) / "foto.jpg"
+                path.parent.mkdir()
+                path.write_bytes(f"original {rank}".encode())
+                paths.append(str(path))
+
+            def search_app():
+                import pandas as pd
+                import streamlit as st
+                from app.components import show_search_results
+
+                results = pd.DataFrame({"rank": range(1, 26), "image_path": st.session_state["paths"]})
+                show_search_results(results)
+
+            with mock.patch("app.components.show_gallery"), mock.patch("app.components.st.download_button") as download:
+                app = AppTest.from_function(search_app)
+                app.session_state["paths"] = paths
+                app.run()
+                download.assert_not_called()
+                button(app, "Preparar ZIP das fotos encontradas").click().run()
+                self.assertEqual(len(app.exception), 0)
+                download.assert_called_once()
+                with ZipFile(download.call_args.args[1]) as archive:
+                    self.assertEqual(len(archive.namelist()), 25)
+                    for rank in range(1, 26):
+                        self.assertEqual(archive.read(f"{rank:04d}_foto.jpg"), f"original {rank}".encode())
+
     def test_completed_album_monitor_and_search_have_independent_manage_buttons(self):
         with tempfile.TemporaryDirectory() as temporary:
             folder = Path(temporary)

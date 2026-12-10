@@ -1,7 +1,14 @@
 # Documentação da aplicação
 
+## Produto Fotuni
+
+Comece pelo [índice da documentação por marcos](produto/README.md). O índice identifica o marco atual, os rascunhos e as condições para avançar.
+
+## Aplicação local de pesquisa
+
 - [Como abrir e usar](../README.md).
 - [Arquitetura e responsabilidades](arquitetura_software.md).
+- [Interface da aplicação local](interface_fotuni.md).
 - [Fotografias, modelos e dados locais](dados_modelos_privacidade.md).
 - [Separação da aplicação e da pesquisa](organizacao_aplicacao_20261021.md).
 - [Ambiente e dependências](../requirements/README.md).
