@@ -6,12 +6,14 @@ import base64
 from html import escape
 import io
 from pathlib import Path
+from zipfile import ZipFile
 
 import cv2
 import pandas as pd
 import streamlit as st
 from PIL import Image
 
+from retrieval.adapters.drive_photos import drive_photo_id, materialize_photo
 from retrieval.adapters.image_preview import load_gallery_preview
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -91,8 +93,12 @@ def show_photo(image, description: str, caption: str = "") -> None:
 def show_photo_dialog(path: Path) -> None:
     try:
         show_photo(load_gallery_preview(path), f"Prévia de {path.name}", path.name)
-        st.caption("Localização do original no computador")
-        st.code(str(path), language=None)
+        identifier = drive_photo_id(path)
+        if identifier:
+            st.link_button("Abrir original no Google Drive", f"https://drive.google.com/file/d/{identifier}/view")
+        else:
+            st.caption("Localização do original no computador")
+            st.code(str(path), language=None)
     except (OSError, ValueError, cv2.error, RuntimeError) as exc:
         show_user_error("A foto não está disponível. Confira se a pasta original continua acessível.", exc)
 
@@ -108,19 +114,32 @@ def simplified_results(results: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame(columns)
 
 
+def result_photo_path(value: str) -> Path:
+    return ROOT / Path(value)
+
+
+def result_photos_zip(results: pd.DataFrame) -> io.BytesIO:
+    archive = io.BytesIO()
+    with ZipFile(archive, mode="w") as photos:
+        for row in results.itertuples(index=False):
+            path = result_photo_path(str(row.image_path))
+            with materialize_photo(path) as local:
+                photos.write(local, arcname=f"{int(row.rank):04d}_{path.name}")
+    archive.seek(0)
+    return archive
+
+
 def show_gallery(results: pd.DataFrame, show_scores: bool = False) -> None:
     for position, row in enumerate(results.itertuples(index=False)):
         # A new row preserves ranking order in the DOM, on small screens and with a keyboard.
         if position % 3 == 0:
             columns = st.columns(3)
         with columns[position % 3], st.container(border=True):
-            path = Path(str(row.image_path))
-            if not path.is_absolute():
-                path = ROOT / path
+            path = result_photo_path(str(row.image_path))
             try:
                 show_photo(load_gallery_preview(path), f"Resultado {row.rank}: {path.name}", f"#{row.rank} · {path.name}")
             except (OSError, ValueError, cv2.error, RuntimeError):
-                st.warning("Prévia indisponível. Confira se a foto ainda está na pasta original.")
+                st.warning("Prévia indisponível. Confira se a foto original continua acessível.")
                 st.caption(f"#{row.rank} · {path.name}")
             if st.button(f"Ampliar foto {row.rank}", key=f"preview_{row.rank}", help=f"Visualizar {path.name} e a localização do original", use_container_width=True):
                 show_photo_dialog(path)
@@ -145,6 +164,15 @@ def show_search_results(results: pd.DataFrame, show_technical: bool = False, ela
         st.info("Nenhuma foto passou pelos critérios desta busca. Tente outra referência ou reduza o rigor em Ajustes da busca." if facial else
                 "Nenhuma foto foi encontrada. Tente outra referência ou confira se o álbum tem fotos disponíveis para busca visual.")
         return
+    if facial and st.button("Preparar ZIP das fotos encontradas"):
+        try:
+            with st.spinner("Copiando os arquivos originais para o ZIP…"):
+                archive = result_photos_zip(results)
+        except OSError as exc:
+            show_user_error("Não foi possível preparar o ZIP completo. Confira se todas as fotos encontradas continuam acessíveis.", exc)
+        else:
+            st.download_button(f"Baixar {len(results)} fotos (.zip)", archive,
+                               file_name="fotuni-fotos-encontradas.zip", mime="application/zip", on_click="ignore")
     pages = (len(results) + RESULTS_PER_PAGE - 1) // RESULTS_PER_PAGE
     if pages > 1:
         current = st.session_state.get("results_page", 1)

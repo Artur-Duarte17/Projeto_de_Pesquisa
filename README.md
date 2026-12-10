@@ -17,12 +17,14 @@ Acesse **http://127.0.0.1:8501**. Para encerrar, pressione **Ctrl+C** no termina
 
 ## Usar
 
-1. Abra **Meus álbuns**, escolha **Adicionar álbum** e informe um nome e a pasta das fotografias.
+1. Abra **Meus álbuns**, escolha **Adicionar álbum** e informe um nome e a pasta das fotografias ou o link de uma pasta do Google Drive.
 2. Clique em **Preparar álbum** e aguarde a análise. CPU é o padrão; CUDA exige o ambiente e a GPU configurados.
 3. Em **Buscar fotos**, escolha o álbum e o tipo de busca na seção **Defina a busca**. Envie uma foto de referência e, para encontrar uma pessoa, escolha o rosto desejado.
 4. Clique em **Buscar fotos no álbum** e confira os resultados. Eles são paginados; o limite pode ser ajustado.
 
 JPEG, PNG, WebP, BMP e HEIC/HEIF são reconhecidos. Vídeos não entram na indexação. Preparar ou atualizar um álbum grava descritores e metadados em `outputs/collections`; os originais precisam continuar disponíveis. A remoção de um álbum exige confirmação e remove seus índices, preservando as fotografias.
+
+Para uma pasta do Google Drive, use um link que já permita listar e baixar as fotos sem login. A preparação analisa todas as fotos compatíveis da pasta e das subpastas. As etapas facial e visual leem os arquivos do Drive em temporários removidos após o uso. A galeria e o ZIP consultam os originais sob demanda e exigem internet.
 
 A preparação continua em segundo plano ao navegar ou fechar a aba. Ao voltar, o acompanhamento mostra a etapa atual, as fotos analisadas em cada uma das duas etapas e o tempo decorrido, com atualização a cada dois segundos. Mantenha a aplicação e o computador ligados. O estado fica salvo por álbum; falhas e interrupções ficam visíveis para uma nova tentativa. A contagem mede fotos examinadas, incluindo as que não puderam ser lidas; completar a primeira etapa ainda não libera a busca. Preparações iniciadas antes desse acompanhamento mostram o estado disponível, sem contagens parciais retroativas.
 
@@ -61,4 +63,4 @@ cd C:\Projeto_de_Pesquisa
 
 O teste integrado `scripts/validate_app_acceptance.py` é separado da suíte: processa fotos reais e cria um álbum exclusivo de validação. Consulte [a documentação](docs/README.md) antes de executá-lo.
 
-Fotografias, recortes, vetores e pesos permanecem locais. Para o novo acervo autorizado, a restrição informada por Artur é **não exibir fotografias de crianças** em demonstrações e documentos. A aplicação não faz essa triagem automaticamente. Veja [dados e modelos](docs/dados_modelos_privacidade.md).
+Recortes, vetores e pesos são processados neste computador. Os originais ficam na pasta local ou no Google Drive, conforme a origem do álbum. Para o novo acervo autorizado, a restrição informada por Artur é **não exibir fotografias de crianças** em demonstrações e documentos. A aplicação não faz essa triagem automaticamente. Veja [dados e modelos](docs/dados_modelos_privacidade.md).

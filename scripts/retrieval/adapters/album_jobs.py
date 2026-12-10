@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 
 from retrieval.adapters import album_store
+from retrieval.adapters.drive_photos import folder_id
 from retrieval.adapters.preparation_progress import LOG_FILE, read_progress, update_progress
 
 _process_snapshot: tuple[float, list[list[str]]] = (0.0, [])
@@ -114,9 +115,16 @@ def any_preparation_running(collections_dir: Path = album_store.COLLECTIONS_DIR)
 
 
 def start_album_preparation(
-    photo_dir: Path, output_dir: Path, name: str, *, device: str = "cpu", overwrite: bool = False,
+    photo_dir: Path | None, output_dir: Path, name: str, *, device: str = "cpu", overwrite: bool = False,
+    drive_link: str | None = None, max_images: int | None = None, resume: bool = False,
     collections_dir: Path = album_store.COLLECTIONS_DIR,
 ) -> None:
+    if drive_link:
+        folder_id(drive_link)
+    if (photo_dir is None and not drive_link) or (photo_dir is not None and drive_link):
+        raise ValueError("Informe uma pasta ou um link do Drive.")
+    if max_images is not None and max_images <= 0:
+        raise ValueError("O limite de fotos precisa ser positivo.")
     # The short lock covers validation and launch, never the page lifetime.
     if not album_store._PREPARATION_LOCK.acquire(blocking=False):
         raise ValueError("Outro álbum já está sendo preparado. Aguarde o término")
@@ -125,11 +133,20 @@ def start_album_preparation(
             raise ValueError("Outro álbum já está sendo preparado. Aguarde o término")
         photo_dir, output_dir = album_store.validate_preparation(
             photo_dir, output_dir, name, device, overwrite, collections_dir)
-        album_store.begin_preparation(photo_dir, output_dir, name)
-        command = album_store.preparation_command(photo_dir, output_dir, name.strip(), device, overwrite)
+        if resume:
+            marker = album_store._read_json(output_dir / album_store.INCOMPLETE_MARKER)
+            if not drive_link or marker.get("drive_link") != drive_link or marker.get("max_images") != max_images:
+                raise ValueError("A preparação pendente do Drive não foi encontrada.")
+            device = marker.get("device") or device
+        album_store.begin_preparation(photo_dir, output_dir, name, drive_link=drive_link,
+                                      max_images=max_images, device=device)
+        command = album_store.preparation_command(photo_dir, output_dir, name.strip(), device, overwrite,
+                                                  drive_link=drive_link, max_images=max_images)
         command.append("--app-job")
+        if resume:
+            command.append("--resume-drive")
         try:
-            with (output_dir / LOG_FILE).open("w", encoding="utf-8") as log:
+            with (output_dir / LOG_FILE).open("a" if resume else "w", encoding="utf-8") as log:
                 _children[output_dir] = subprocess.Popen(
                     command, cwd=album_store.ROOT, stdout=log, stderr=subprocess.STDOUT,
                     env={**os.environ, "PYTHONUNBUFFERED": "1", "PYTHONIOENCODING": "utf-8",
